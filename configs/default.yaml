@@ -1,0 +1,27 @@
+# Default experiment configuration. Copy and modify for new experiments.
+seed: 0
+env: CartPole-v1
+
+data:
+  random_episodes: 10        # initial data from a random policy
+  val_fraction: 0.2
+
+model:
+  hidden_sizes: [128, 128]
+  predict_delta: true
+  lr: 1.0e-3
+  batch_size: 256
+  max_epochs: 200
+  early_stopping_patience: 10
+
+planner:
+  type: random_shooting      # random_shooting | cem
+  horizon: 20
+  num_sequences: 500
+  cem_iterations: 5
+  cem_elite_fraction: 0.1
+
+loop:
+  iterations: 10             # collect -> retrain -> control
+  episodes_per_iteration: 1
+  eval_episodes: 5
