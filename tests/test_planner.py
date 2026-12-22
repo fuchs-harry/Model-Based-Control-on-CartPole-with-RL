@@ -18,6 +18,7 @@ from mbrl.planner import (
     compute_alive_mask,
     plan_action,
     predicted_returns,
+    refit_elite_probs,
     rollout_states,
     sample_action_sequences,
     select_best_first_action,
@@ -379,6 +380,25 @@ def test_cartpole_termination_matches_gymnasium_on_random_states() -> None:
     assert 0 < num_terminated < num_checked
 
 
+def test_refit_elite_probs_shape_and_elite_mean() -> None:
+    """CEM refit returns shape (H,) matching the mean action frequency of top elites."""
+    action_seqs = torch.tensor(
+        [
+            [1, 0, 1],
+            [1, 0, 0],
+            [0, 1, 0],
+            [0, 1, 1],
+        ],
+        dtype=torch.long,
+    )
+    returns = torch.tensor([10.0, 9.0, 1.0, 0.0], dtype=torch.float32)
+
+    probs = refit_elite_probs(action_seqs, returns, elite_fraction=0.5)
+
+    assert probs.shape == (3,)
+    assert np.allclose(probs, np.array([1.0, 0.0, 0.5]))
+
+
 def test_select_best_first_action_picks_max_and_breaks_ties() -> None:
     """Unique maximum picks that sequence's first action and ties use majority vote."""
     action_seqs = torch.tensor([[0, 0], [1, 1], [0, 1]], dtype=torch.long)
@@ -402,7 +422,20 @@ def test_random_shooting_returns_valid_action() -> None:
     assert action in {0, 1}
 
 
-@pytest.mark.parametrize("planner_type", ["random_shooting"])
+def test_cem_returns_valid_action() -> None:
+    """CEM returns a Python int in {0, 1}."""
+    model = ConstantDeltaStubModel(safe_action=1)
+    config = make_test_config(planner_type="cem", seed=3)
+    rng = np.random.default_rng(config.seed)
+    state = np.zeros(4, dtype=np.float32)
+
+    action = plan_action(state, model, cartpole_reward_and_done, config, rng)
+
+    assert type(action) is int
+    assert action in {0, 1}
+
+
+@pytest.mark.parametrize("planner_type", ["random_shooting", "cem"])
 def test_same_seed_and_state_give_same_action(planner_type: str) -> None:
     """Identical seed and state produce identical action sequences."""
     model = ConstantDeltaStubModel(safe_action=1, unsafe_theta_delta=0.05)
@@ -418,7 +451,7 @@ def test_same_seed_and_state_give_same_action(planner_type: str) -> None:
     assert actions_a == actions_b
 
 
-@pytest.mark.parametrize("planner_type", ["random_shooting"])
+@pytest.mark.parametrize("planner_type", ["random_shooting", "cem"])
 @pytest.mark.parametrize("safe_action", [0, 1])
 def test_planner_chooses_safe_action_on_stub_dynamics(
     planner_type: str,
@@ -461,6 +494,7 @@ def test_mpc_planner_from_config_runs_with_default_yaml() -> None:
     ("planner_type", "num_sequences"),
     [
         ("random_shooting", 500),
+        ("cem", 150),
     ],
 )
 def test_planner_keeps_pole_up_with_true_cartpole_dynamics(

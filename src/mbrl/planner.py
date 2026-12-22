@@ -1,4 +1,4 @@
-"""Model Predictive Control (MPC) planner with random shooting.
+"""Model Predictive Control (MPC) planner with random shooting and discrete CEM.
 
 The dynamics model and reward interfaces are defined as Protocols below.
 TODO: Align DynamicsModel and RewardFn with src/mbrl/model.py and
@@ -224,6 +224,29 @@ def predicted_returns(
         return (rewards * alive_mask).sum(dim=1)
 
 
+def refit_elite_probs(
+    action_seqs: torch.Tensor,
+    returns: torch.Tensor,
+    elite_fraction: float,
+) -> np.ndarray:
+    """Refit per-step Bernoulli action probabilities to the top elite sequences.
+
+    Args:
+        action_seqs: candidate action sequences in {0, 1}, (K, H).
+        returns: predicted return per sequence, (K,).
+        elite_fraction: fraction of sequences selected as elites, in (0, 1].
+
+    Returns:
+        Updated per-step probabilities P(a_h = 1), (H,).
+    """
+    # Discrete CEM refit adapted from Chua et al. (2018).
+    num_sequences = action_seqs.shape[0]
+    num_elites = max(1, round(num_sequences * elite_fraction))
+    elite_indices = torch.topk(returns, k=num_elites, dim=0).indices
+    elite_seqs = action_seqs[elite_indices]
+    return elite_seqs.to(torch.float64).mean(dim=0).cpu().numpy()
+
+
 def select_best_first_action(
     action_seqs: torch.Tensor,
     returns: torch.Tensor,
@@ -296,6 +319,50 @@ def _plan_random_shooting(
     return select_best_first_action(action_seqs, returns)
 
 
+def _plan_cem(
+    start_states: torch.Tensor,
+    model: DynamicsModel,
+    reward_fn: RewardFn,
+    config: PlannerConfig,
+    rng: np.random.Generator,
+) -> int:
+    """Plan one action with discrete Cross-Entropy Method (CEM) MPC.
+
+    Args:
+        start_states: repeated current state, (K, state_dim).
+        model: learned dynamics model predicting Δs = s' - s.
+        reward_fn: callable returning (rewards, is_terminal) for predicted states.
+        config: planner hyperparameters.
+        rng: seeded numpy Generator.
+
+    Returns:
+        First discrete action in {0, 1}.
+    """
+    # Iterative CEM planning adapted for binary actions from Chua et al. (2018).
+    probs = np.full(config.horizon, 0.5, dtype=np.float64)
+    best_return = float("-inf")
+    best_action = 0
+
+    for _ in range(config.cem_iterations):
+        action_seqs = sample_action_sequences(
+            config.num_sequences,
+            config.horizon,
+            probs,
+            rng,
+        )
+        returns = predicted_returns(model, reward_fn, start_states, action_seqs)
+        iter_max_return = float(returns.max().item())
+
+        # Prefer later refined iterations when two iterations tie on max return.
+        if iter_max_return >= best_return:
+            best_return = iter_max_return
+            best_action = select_best_first_action(action_seqs, returns)
+
+        probs = refit_elite_probs(action_seqs, returns, config.cem_elite_fraction)
+
+    return best_action
+
+
 def plan_action(
     state: np.ndarray | torch.Tensor,
     model: DynamicsModel,
@@ -318,7 +385,7 @@ def plan_action(
     start_states = _prepare_start_states(state, config.num_sequences)
     if config.planner_type == "random_shooting":
         return _plan_random_shooting(start_states, model, reward_fn, config, rng)
-    raise NotImplementedError("CEM planner is not implemented yet.")
+    return _plan_cem(start_states, model, reward_fn, config, rng)
 
 
 class MPCPlanner:
