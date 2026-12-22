@@ -1,4 +1,4 @@
-"""Unit tests for the MPC planner in src/mbrl/planner.py."""
+"""Unit and true-dynamics tests for the MPC planner in src/mbrl/planner.py."""
 
 from __future__ import annotations
 
@@ -13,14 +13,25 @@ import yaml
 from torch import nn
 
 from mbrl.planner import (
+    MPCPlanner,
     PlannerConfig,
     compute_alive_mask,
+    plan_action,
     predicted_returns,
     rollout_states,
     sample_action_sequences,
+    select_best_first_action,
 )
 
-# Gymnasium CartPole-v1 failure thresholds.
+# Gymnasium CartPole-v1 physical constants and failure thresholds.
+CARTPOLE_GRAVITY = 9.8
+CARTPOLE_MASSCART = 1.0
+CARTPOLE_MASSPOLE = 0.1
+CARTPOLE_TOTAL_MASS = CARTPOLE_MASSCART + CARTPOLE_MASSPOLE
+CARTPOLE_HALF_LENGTH = 0.5
+CARTPOLE_POLEMASS_LENGTH = CARTPOLE_MASSPOLE * CARTPOLE_HALF_LENGTH
+CARTPOLE_FORCE_MAG = 10.0
+CARTPOLE_TAU = 0.02
 CARTPOLE_X_THRESHOLD = 2.4
 CARTPOLE_THETA_THRESHOLD = 12 * 2 * math.pi / 360
 
@@ -93,6 +104,86 @@ class ConstantDeltaStubModel(nn.Module):
         is_unsafe = actions != self.safe_action
         deltas[is_unsafe, 2] = self.unsafe_theta_delta
         return deltas
+
+
+class TrueCartPoleDynamicsModel(nn.Module):
+    """Exact vectorized CartPole-v1 Euler dynamics returning Δs = s' - s.
+
+    Used to test the planner without learned-model error (Chua et al., 2018).
+    """
+
+    def forward(self, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+        """Compute exact CartPole-v1 single-step state deltas in batch.
+
+        Args:
+            states: current CartPole states, (K, 4).
+            actions: discrete actions in {0, 1}, (K,).
+
+        Returns:
+            Exact single-step state deltas Δs = s' - s, (K, 4).
+        """
+        _, x_dot, theta, theta_dot = (
+            states[:, 0],
+            states[:, 1],
+            states[:, 2],
+            states[:, 3],
+        )
+        force = torch.where(actions == 1, CARTPOLE_FORCE_MAG, -CARTPOLE_FORCE_MAG)
+        cos_theta = torch.cos(theta)
+        sin_theta = torch.sin(theta)
+
+        temp = (
+            force + CARTPOLE_POLEMASS_LENGTH * theta_dot.square() * sin_theta
+        ) / CARTPOLE_TOTAL_MASS
+        theta_acc = (CARTPOLE_GRAVITY * sin_theta - cos_theta * temp) / (
+            CARTPOLE_HALF_LENGTH
+            * (4.0 / 3.0 - CARTPOLE_MASSPOLE * cos_theta.square() / CARTPOLE_TOTAL_MASS)
+        )
+        x_acc = (
+            temp
+            - CARTPOLE_POLEMASS_LENGTH * theta_acc * cos_theta / CARTPOLE_TOTAL_MASS
+        )
+
+        return torch.stack(
+            [
+                CARTPOLE_TAU * x_dot,
+                CARTPOLE_TAU * x_acc,
+                CARTPOLE_TAU * theta_dot,
+                CARTPOLE_TAU * theta_acc,
+            ],
+            dim=-1,
+        )
+
+
+def make_test_config(
+    planner_type: str = "random_shooting",
+    horizon: int = 10,
+    num_sequences: int = 32,
+    cem_iterations: int = 3,
+    cem_elite_fraction: float = 0.2,
+    seed: int = 0,
+) -> PlannerConfig:
+    """Create a small CPU-friendly PlannerConfig for unit tests.
+
+    Args:
+        planner_type: "random_shooting" or "cem".
+        horizon: planning horizon H.
+        num_sequences: number of sampled sequences K.
+        cem_iterations: number of CEM iterations.
+        cem_elite_fraction: fraction of elite sequences kept per iteration.
+        seed: fixed RNG seed.
+
+    Returns:
+        PlannerConfig instance.
+    """
+    return PlannerConfig(
+        planner_type=planner_type,
+        horizon=horizon,
+        num_sequences=num_sequences,
+        cem_iterations=cem_iterations,
+        cem_elite_fraction=cem_elite_fraction,
+        seed=seed,
+    )
 
 
 def test_planner_config_loads_default_yaml() -> None:
@@ -286,3 +377,120 @@ def test_cartpole_termination_matches_gymnasium_on_random_states() -> None:
 
     # Confirm the random sample covered both surviving and terminal transitions.
     assert 0 < num_terminated < num_checked
+
+
+def test_select_best_first_action_picks_max_and_breaks_ties() -> None:
+    """Unique maximum picks that sequence's first action and ties use majority vote."""
+    action_seqs = torch.tensor([[0, 0], [1, 1], [0, 1]], dtype=torch.long)
+    unique_returns = torch.tensor([1.0, 5.0, 2.0])
+    assert select_best_first_action(action_seqs, unique_returns) == 1
+
+    tied_returns = torch.tensor([5.0, 5.0, 5.0])
+    assert select_best_first_action(action_seqs, tied_returns) == 0
+
+
+def test_random_shooting_returns_valid_action() -> None:
+    """Random shooting returns a Python int in {0, 1}."""
+    model = ConstantDeltaStubModel(safe_action=1)
+    config = make_test_config(planner_type="random_shooting", seed=3)
+    rng = np.random.default_rng(config.seed)
+    state = np.zeros(4, dtype=np.float32)
+
+    action = plan_action(state, model, cartpole_reward_and_done, config, rng)
+
+    assert type(action) is int
+    assert action in {0, 1}
+
+
+@pytest.mark.parametrize("planner_type", ["random_shooting"])
+def test_same_seed_and_state_give_same_action(planner_type: str) -> None:
+    """Identical seed and state produce identical action sequences."""
+    model = ConstantDeltaStubModel(safe_action=1, unsafe_theta_delta=0.05)
+    config = make_test_config(planner_type=planner_type, seed=42)
+    state = np.array([0.1, -0.2, 0.05, 0.03], dtype=np.float32)
+
+    planner_a = MPCPlanner(model, cartpole_reward_and_done, config)
+    planner_b = MPCPlanner(model, cartpole_reward_and_done, config)
+
+    actions_a = [planner_a.select_action(state) for _ in range(5)]
+    actions_b = [planner_b.select_action(state) for _ in range(5)]
+
+    assert actions_a == actions_b
+
+
+@pytest.mark.parametrize("planner_type", ["random_shooting"])
+@pytest.mark.parametrize("safe_action", [0, 1])
+def test_planner_chooses_safe_action_on_stub_dynamics(
+    planner_type: str,
+    safe_action: int,
+) -> None:
+    """Planner selects the action that keeps the pole upright in a stub model."""
+    # Any single unsafe step pushes theta past the 0.209 rad threshold.
+    model = ConstantDeltaStubModel(safe_action=safe_action, unsafe_theta_delta=0.25)
+    config = make_test_config(
+        planner_type=planner_type,
+        horizon=6,
+        num_sequences=64,
+        cem_iterations=3,
+        cem_elite_fraction=0.25,
+        seed=0,
+    )
+    planner = MPCPlanner(model, cartpole_reward_and_done, config)
+    state = np.zeros(4, dtype=np.float32)
+
+    action = planner.select_action(state)
+
+    assert action == safe_action
+
+
+def test_mpc_planner_from_config_runs_with_default_yaml() -> None:
+    """MPCPlanner.from_config builds a working planner from configs/default.yaml."""
+    with DEFAULT_CONFIG_PATH.open("r", encoding="utf-8") as handle:
+        raw_config = yaml.safe_load(handle)
+
+    model = ConstantDeltaStubModel(safe_action=1)
+    planner = MPCPlanner.from_config(raw_config, model, cartpole_reward_and_done)
+    action = planner.select_action(np.zeros(4, dtype=np.float32))
+
+    assert type(action) is int
+    assert action in {0, 1}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    ("planner_type", "num_sequences"),
+    [
+        ("random_shooting", 500),
+    ],
+)
+def test_planner_keeps_pole_up_with_true_cartpole_dynamics(
+    planner_type: str,
+    num_sequences: int,
+) -> None:
+    """With exact CartPole dynamics, MPC solves a full 500-step CartPole-v1 episode."""
+    env = gym.make("CartPole-v1")
+    obs, _ = env.reset(seed=0)
+    true_model = TrueCartPoleDynamicsModel()
+    config = PlannerConfig(
+        planner_type=planner_type,
+        horizon=20,
+        num_sequences=num_sequences,
+        cem_iterations=5,
+        cem_elite_fraction=0.1,
+        seed=0,
+    )
+    planner = MPCPlanner(true_model, cartpole_reward_and_done, config)
+
+    episode_return = 0.0
+    is_done = False
+
+    try:
+        while not is_done:
+            action = planner.select_action(obs)
+            obs, reward, is_terminated, is_truncated, _ = env.step(action)
+            episode_return += float(reward)
+            is_done = bool(is_terminated or is_truncated)
+    finally:
+        env.close()
+
+    assert episode_return == 500.0
