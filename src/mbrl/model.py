@@ -1,4 +1,6 @@
 """TODO: see README.md for what belongs in model.py."""
+import copy
+
 import torch
 from torch import nn
 
@@ -57,12 +59,20 @@ def loss_fn(model, s, a, s_next):
     return nn.functional.mse_loss(model(s, a), ds_norm)
 
 
-def train_model(model, train_loader, val_loader, lr, max_epochs):
-    """Train with Adam and return the train and validation loss of every epoch."""
+def train_model(model, train_loader, val_loader, lr, max_epochs, patience):
+    """Train with Adam and early stopping, return the train and validation loss of every epoch.
+
+    Stops when the validation loss has not improved for `patience` epochs. The model ends up
+    with the weights of its best epoch, not of its last one.
+    """
     # mean and std come from the training data only, the validation data must stay unseen
     model.set_normalisation(train_loader.dataset.s, train_loader.dataset.s_next)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     history = {"train": [], "val": []}
+
+    best_val_loss = float("inf")
+    best_weights = copy.deepcopy(model.state_dict())  # a real copy, training changes the originals
+    epochs_without_improvement = 0
 
     for epoch in range(max_epochs):
         # Training: one weight update per batch
@@ -83,6 +93,17 @@ def train_model(model, train_loader, val_loader, lr, max_epochs):
         history["train"].append(train_loss / len(train_loader.dataset))
         history["val"].append(val_loss / len(val_loader.dataset))
 
+        # Early stopping: remember the best weights, stop after `patience` epochs without a new best
+        if history["val"][-1] < best_val_loss:
+            best_val_loss = history["val"][-1]
+            best_weights = copy.deepcopy(model.state_dict())
+            epochs_without_improvement = 0
+        else:
+            epochs_without_improvement += 1
+            if epochs_without_improvement >= patience:
+                break
+
+    model.load_state_dict(best_weights)
     return history
 
 
@@ -94,5 +115,5 @@ if __name__ == "__main__":  # temporary check
     episodes = collect(env, lambda s: int(env.action_space.sample()), 50)
     train_loader, val_loader = make_loaders(episodes, val_fraction=0.2, batch_size=64, seed=0)
     model = DynamicsModel([128, 128])
-    history = train_model(model, train_loader, val_loader, lr=1e-3, max_epochs=100)
-    print(history["val"][0], history["val"][-1])
+    history = train_model(model, train_loader, val_loader, lr=1e-3, max_epochs=200, patience=10)
+    print(len(history["val"]), "epochs, best validation loss", min(history["val"]))
