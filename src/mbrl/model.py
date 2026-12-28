@@ -10,11 +10,13 @@ class DynamicsModel(nn.Module):
     def __init__(self, hidden_sizes):
         super().__init__()
         h1, h2 = hidden_sizes
+        # SiLU is smooth like the real dynamics. ReLU is piecewise linear and was clearly worse
+        # in states with little training data.
         self.net = nn.Sequential(
             nn.Linear(5,h1),
-            nn.ReLU(),
+            nn.SiLU(),
             nn.Linear(h1,h2),
-            nn.ReLU(),
+            nn.SiLU(),
             nn.Linear(h2, 4)
         )
 

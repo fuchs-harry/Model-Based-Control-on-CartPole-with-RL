@@ -5,9 +5,10 @@ env: CartPole-v1
 data:
   random_episodes: 50        # initial data from a random policy
   val_fraction: 0.2
+  mirror: true               # add the mirror image of every training transition
 
 model:
-  hidden_sizes: [128, 128]
+  hidden_sizes: [256, 256]
   predict_delta: true
   lr: 1.0e-3
   batch_size: 64

@@ -84,6 +84,16 @@ class TransitionDataset(Dataset):
         self.s_next = torch.from_numpy(s_next).float()
         self.ret    = torch.from_numpy(ret).float()
 
+    def add_mirrored(self):
+        """Add the mirror image of every transition, which doubles the data.
+
+        CartPole is symmetric: with left and right swapped, all four state values change their
+        sign and action 0 (push left) becomes action 1 (push right).
+        """
+        self.s      = torch.cat([self.s, -self.s])
+        self.a      = torch.cat([self.a, 1 - self.a])
+        self.s_next = torch.cat([self.s_next, -self.s_next])
+
     def __len__(self):
         # number of transitions N
         return len(self.s)
@@ -93,8 +103,12 @@ class TransitionDataset(Dataset):
         return self.s[i], self.a[i], self.s_next[i]
 
 
-def make_loaders(episodes, val_fraction, batch_size, seed):
-    """Split the episodes and return a train and a validation DataLoader."""
+def make_loaders(episodes, val_fraction, batch_size, seed, mirror=False):
+    """Split the episodes and return a train and a validation DataLoader.
+
+    With `mirror`, the training data also contains the mirror image of every transition. The
+    validation data always stays as it was recorded.
+    """
     # 1. random_split(episodes, [train share, val share], generator=...)
     #    for a fixed split: torch.Generator().manual_seed(seed)
     # 2. one TransitionDataset for each part
@@ -107,6 +121,8 @@ def make_loaders(episodes, val_fraction, batch_size, seed):
 
     train_ds = TransitionDataset(train_ds)
     val_ds = TransitionDataset(val_ds)
+    if mirror:
+        train_ds.add_mirrored()
 
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
     val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False)
