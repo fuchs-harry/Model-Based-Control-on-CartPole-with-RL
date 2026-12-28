@@ -1,7 +1,7 @@
 """TODO: see README.md for what belongs in data.py."""
 
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, random_split
 
 import gymnasium as gym
 
@@ -93,11 +93,31 @@ class TransitionDataset(Dataset):
         return self.s[i], self.a[i], self.s_next[i]
 
 
+def make_loaders(episodes, val_fraction, batch_size, seed):
+    """Split the episodes and return a train and a validation DataLoader."""
+    # 1. random_split(episodes, [train share, val share], generator=...)
+    #    for a fixed split: torch.Generator().manual_seed(seed)
+    # 2. one TransitionDataset for each part
+    # 3. one DataLoader for each part
+
+    train_ds, val_ds = random_split(
+    episodes, [1 - val_fraction, val_fraction],
+    generator=torch.Generator().manual_seed(seed)   # reproducible
+    )
+
+    train_ds = TransitionDataset(train_ds)
+    val_ds = TransitionDataset(val_ds)
+    
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
+    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False)
+    
+    return train_loader, val_loader
+
+
 if __name__ == "__main__":  # temporary check
     env = make_env("CartPole-v1", seed=0)
     episodes = collect(env, lambda s: int(env.action_space.sample()), 10)
-    data = TransitionDataset(episodes)
-    print(len(episodes), len(data))   # 10 234
-    print(data[0])                    # one (s, a, s_next) as tensors
-
-
+    train_loader, val_loader = make_loaders(episodes, val_fraction=0.2, batch_size=32, seed=0)
+    print(len(train_loader.dataset), len(val_loader.dataset))   # 195 39
+    s, a, s_next = next(iter(train_loader))
+    print(s.shape, a.shape, s_next.shape)   # (32, 4) (32,) (32, 4)
