@@ -105,15 +105,3 @@ def train_model(model, train_loader, val_loader, lr, max_epochs, patience):
 
     model.load_state_dict(best_weights)
     return history
-
-
-if __name__ == "__main__":  # temporary check
-    from data import collect, make_env, make_loaders
-
-    torch.manual_seed(0)
-    env = make_env("CartPole-v1", seed=0)
-    episodes = collect(env, lambda s: int(env.action_space.sample()), 50)
-    train_loader, val_loader = make_loaders(episodes, val_fraction=0.2, batch_size=64, seed=0)
-    model = DynamicsModel([128, 128])
-    history = train_model(model, train_loader, val_loader, lr=1e-3, max_epochs=200, patience=10)
-    print(len(history["val"]), "epochs, best validation loss", min(history["val"]))
