@@ -1,9 +1,4 @@
-"""Model Predictive Control (MPC) planner with random shooting and discrete CEM.
-
-The dynamics model and reward interfaces are defined as Protocols below.
-TODO: Align DynamicsModel and RewardFn with src/mbrl/model.py and
-src/mbrl/reward.py once their function signatures are finalized.
-"""
+"""MPC planner with random shooting and discrete CEM."""
 
 from __future__ import annotations
 
@@ -18,62 +13,42 @@ VALID_PLANNER_TYPES = ("random_shooting", "cem")
 
 
 class DynamicsModel(Protocol):
-    """Expected interface for a learned state-delta dynamics model.
-
-    TODO: Align this protocol with the final model class or adapter in
-    src/mbrl/model.py. The planner expects raw states and discrete actions,
-    and expects unnormalised state deltas Δs = s' - s in return.
-    """
+    """Expected interface matching mbrl.model.DynamicsModel."""
 
     def eval(self) -> Any:
-        """Switch the model to evaluation mode."""
         ...
 
     def __call__(self, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
-        """Predict state differences Δs = s' - s for a batch of transitions.
+        """Predict unnormalised state deltas Δs = s' - s.
 
         Args:
-            states: current states, (K, state_dim).
+            states: raw states, (K, state_dim).
             actions: discrete actions in {0, 1}, (K,).
 
         Returns:
-            Predicted state deltas Δs, (K, state_dim).
+            Unnormalised state deltas Δs, (K, state_dim).
         """
         ...
 
 
 class RewardFn(Protocol):
-    """Expected interface for CartPole reward and termination evaluation.
-
-    TODO: Align this protocol with the final functions in src/mbrl/reward.py.
-    If reward.py exposes separate reward and termination functions, wrap them
-    into a single callable matching this protocol.
-    """
+    """Expected interface matching mbrl.reward.alive_reward and shaped_reward."""
 
     def __call__(self, states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute step rewards and termination flags for predicted states.
+        """Score predicted states and flag terminal ones.
 
         Args:
-            states: predicted states flattened across rollouts, (N, state_dim).
+            states: flattened predicted states, (N, state_dim).
 
         Returns:
-            Tuple of (rewards, is_terminal), each of shape (N,).
+            Tuple of (rewards, is_terminal), each (N,).
         """
         ...
 
 
 @dataclass(frozen=True)
 class PlannerConfig:
-    """MPC planner hyperparameters loaded from an experiment YAML config.
-
-    Args:
-        planner_type: optimizer name, either "random_shooting" or "cem".
-        horizon: planning horizon H in steps.
-        num_sequences: number of sampled action sequences K per iteration.
-        cem_iterations: number of CEM sampling and refit iterations.
-        cem_elite_fraction: fraction of top sequences kept as CEM elites.
-        seed: random seed for the planner's numpy Generator.
-    """
+    """MPC hyperparameters loaded from an experiment config."""
 
     planner_type: str
     horizon: int
@@ -83,7 +58,6 @@ class PlannerConfig:
     seed: int
 
     def __post_init__(self) -> None:
-        """Validate hyperparameter values from the configuration."""
         if self.planner_type not in VALID_PLANNER_TYPES:
             raise ValueError(
                 f"Unknown planner type {self.planner_type!r}. "
@@ -106,14 +80,7 @@ class PlannerConfig:
 
     @classmethod
     def from_dict(cls, config: Mapping[str, Any]) -> PlannerConfig:
-        """Build a PlannerConfig from a parsed experiment YAML dictionary.
-
-        Args:
-            config: full experiment config containing "seed" and "planner".
-
-        Returns:
-            Validated PlannerConfig instance.
-        """
+        """Build a PlannerConfig from a YAML dict with 'seed' and 'planner' keys."""
         planner_cfg = config["planner"]
         return cls(
             planner_type=str(planner_cfg["type"]),
@@ -131,16 +98,16 @@ def sample_action_sequences(
     probs: np.ndarray,
     rng: np.random.Generator,
 ) -> torch.Tensor:
-    """Sample binary action sequences from per-step Bernoulli probabilities.
+    """Sample binary sequences from per-step Bernoulli probabilities.
 
     Args:
-        num_sequences: number of candidate sequences K.
-        horizon: sequence length H.
-        probs: probability P(a_h = 1) for each horizon step, (H,).
-        rng: seeded numpy Generator used for all sampling.
+        num_sequences: K.
+        horizon: H.
+        probs: P(a_h = 1) per step, (H,).
+        rng: seeded numpy Generator.
 
     Returns:
-        Discrete action sequences in {0, 1}, (K, H) with dtype torch.long.
+        Actions in {0, 1}, (K, H) as torch.long.
     """
     if probs.shape != (horizon,):
         raise ValueError(f"probs must have shape ({horizon},), got {probs.shape}.")
@@ -154,15 +121,15 @@ def rollout_states(
     states: torch.Tensor,
     action_seqs: torch.Tensor,
 ) -> torch.Tensor:
-    """Roll out all candidate action sequences in parallel using delta predictions.
+    """Roll out K sequences in parallel over horizon H using Δs predictions.
 
     Args:
-        model: learned dynamics model predicting Δs = s' - s.
+        model: dynamics model returning unnormalised Δs = s' - s.
         states: start state repeated per sequence, (K, state_dim).
-        action_seqs: discrete actions in {0, 1}, (K, H).
+        action_seqs: actions in {0, 1}, (K, H).
 
     Returns:
-        Predicted next states for every step, (K, H, state_dim).
+        Predicted next states, (K, H, state_dim).
     """
     horizon = action_seqs.shape[1]
     current_states = states
@@ -178,15 +145,15 @@ def rollout_states(
 
 
 def compute_alive_mask(is_terminal: torch.Tensor) -> torch.Tensor:
-    """Build a mask that stays False once a rollout reaches a terminal state.
+    """Keep mask False from the first terminal step onward.
 
     Args:
-        is_terminal: boolean termination flags per predicted state, (K, H).
+        is_terminal: termination flags per step, (K, H).
 
     Returns:
         Boolean alive mask, (K, H).
     """
-    # A cumulative sum stays positive after the first terminal step.
+    # Cumulative sum stays positive after the first terminal step.
     has_fallen = is_terminal.to(torch.bool).cumsum(dim=1) > 0
     return ~has_fallen
 
@@ -197,13 +164,13 @@ def predicted_returns(
     states: torch.Tensor,
     action_seqs: torch.Tensor,
 ) -> torch.Tensor:
-    """Roll out each action sequence in the learned model and sum its reward.
+    """Roll out each sequence in the model and sum its unmasked rewards.
 
     Args:
-        model: learned dynamics model predicting Δs = s' - s.
-        reward_fn: callable returning (rewards, is_terminal) for predicted states.
+        model: dynamics model returning unnormalised Δs = s' - s.
+        reward_fn: callable returning (rewards, is_terminal).
         states: start state repeated per sequence, (K, state_dim).
-        action_seqs: discrete actions in {0, 1}, (K, H).
+        action_seqs: actions in {0, 1}, (K, H).
 
     Returns:
         Predicted return per sequence, (K,).
@@ -229,15 +196,15 @@ def refit_elite_probs(
     returns: torch.Tensor,
     elite_fraction: float,
 ) -> np.ndarray:
-    """Refit per-step Bernoulli action probabilities to the top elite sequences.
+    """Refit per-step Bernoulli probabilities to the top elite sequences.
 
     Args:
-        action_seqs: candidate action sequences in {0, 1}, (K, H).
+        action_seqs: actions in {0, 1}, (K, H).
         returns: predicted return per sequence, (K,).
-        elite_fraction: fraction of sequences selected as elites, in (0, 1].
+        elite_fraction: share of top sequences kept, in (0, 1].
 
     Returns:
-        Updated per-step probabilities P(a_h = 1), (H,).
+        Updated P(a_h = 1) per step, (H,).
     """
     # Discrete CEM refit adapted from Chua et al. (2018).
     num_sequences = action_seqs.shape[0]
@@ -251,13 +218,10 @@ def select_best_first_action(
     action_seqs: torch.Tensor,
     returns: torch.Tensor,
 ) -> int:
-    """Choose the first action from the highest-scoring action sequences.
-
-    When multiple sequences tie for the exact maximum return, pick the more
-    frequent first action among those tied sequences.
+    """Pick the first action of the best sequences, breaking ties by majority.
 
     Args:
-        action_seqs: candidate action sequences in {0, 1}, (K, H).
+        action_seqs: actions in {0, 1}, (K, H).
         returns: predicted return per sequence, (K,).
 
     Returns:
@@ -273,15 +237,7 @@ def _prepare_start_states(
     state: np.ndarray | torch.Tensor,
     num_sequences: int,
 ) -> torch.Tensor:
-    """Convert a single state vector into a repeated batch tensor.
-
-    Args:
-        state: current environment state, (state_dim,).
-        num_sequences: number of candidate sequences K.
-
-    Returns:
-        Start state repeated per sequence, (K, state_dim) with dtype torch.float32.
-    """
+    """Repeat a 1D state (state_dim,) into a float32 batch (K, state_dim)."""
     state_tensor = torch.as_tensor(state, dtype=torch.float32)
     if state_tensor.ndim != 1:
         raise ValueError(f"state must be 1D, got shape {tuple(state_tensor.shape)}.")
@@ -295,18 +251,6 @@ def _plan_random_shooting(
     config: PlannerConfig,
     rng: np.random.Generator,
 ) -> int:
-    """Plan one action with uniform random shooting MPC.
-
-    Args:
-        start_states: repeated current state, (K, state_dim).
-        model: learned dynamics model predicting Δs = s' - s.
-        reward_fn: callable returning (rewards, is_terminal) for predicted states.
-        config: planner hyperparameters.
-        rng: seeded numpy Generator.
-
-    Returns:
-        First discrete action in {0, 1}.
-    """
     # Random shooting MPC as in Nagabandi et al. (2018).
     uniform_probs = np.full(config.horizon, 0.5, dtype=np.float64)
     action_seqs = sample_action_sequences(
@@ -326,19 +270,7 @@ def _plan_cem(
     config: PlannerConfig,
     rng: np.random.Generator,
 ) -> int:
-    """Plan one action with discrete Cross-Entropy Method (CEM) MPC.
-
-    Args:
-        start_states: repeated current state, (K, state_dim).
-        model: learned dynamics model predicting Δs = s' - s.
-        reward_fn: callable returning (rewards, is_terminal) for predicted states.
-        config: planner hyperparameters.
-        rng: seeded numpy Generator.
-
-    Returns:
-        First discrete action in {0, 1}.
-    """
-    # Iterative CEM planning adapted for binary actions from Chua et al. (2018).
+    # Discrete CEM MPC adapted from Chua et al. (2018).
     probs = np.full(config.horizon, 0.5, dtype=np.float64)
     best_return = float("-inf")
     best_action = 0
@@ -353,7 +285,7 @@ def _plan_cem(
         returns = predicted_returns(model, reward_fn, start_states, action_seqs)
         iter_max_return = float(returns.max().item())
 
-        # Prefer later refined iterations when two iterations tie on max return.
+        # Prefer later refined iterations on a tie.
         if iter_max_return >= best_return:
             best_return = iter_max_return
             best_action = select_best_first_action(action_seqs, returns)
@@ -370,17 +302,17 @@ def plan_action(
     config: PlannerConfig,
     rng: np.random.Generator,
 ) -> int:
-    """Plan an action sequence over horizon H and return only its first action.
+    """Plan over horizon H and return only the first action (receding horizon).
 
     Args:
-        state: current environment state, (state_dim,).
-        model: learned dynamics model predicting Δs = s' - s.
-        reward_fn: callable returning (rewards, is_terminal) for predicted states.
-        config: planner hyperparameters loaded from config.
+        state: current state, (state_dim,).
+        model: dynamics model returning unnormalised Δs = s' - s.
+        reward_fn: callable returning (rewards, is_terminal).
+        config: planner hyperparameters.
         rng: seeded numpy Generator.
 
     Returns:
-        First discrete action in {0, 1} for receding-horizon execution.
+        First discrete action in {0, 1}.
     """
     start_states = _prepare_start_states(state, config.num_sequences)
     if config.planner_type == "random_shooting":
@@ -397,13 +329,6 @@ class MPCPlanner:
         reward_fn: RewardFn,
         config: PlannerConfig,
     ) -> None:
-        """Store model, reward function, config, and initialize a seeded RNG.
-
-        Args:
-            model: learned dynamics model predicting Δs = s' - s.
-            reward_fn: callable returning (rewards, is_terminal) for predicted states.
-            config: planner hyperparameters including the random seed.
-        """
         self.model = model
         self.reward_fn = reward_fn
         self.config = config
@@ -416,28 +341,12 @@ class MPCPlanner:
         model: DynamicsModel,
         reward_fn: RewardFn,
     ) -> MPCPlanner:
-        """Create an MPCPlanner directly from a parsed experiment YAML dict.
-
-        Args:
-            config: full experiment config containing "seed" and "planner".
-            model: learned dynamics model predicting Δs = s' - s.
-            reward_fn: callable returning (rewards, is_terminal) for predicted states.
-
-        Returns:
-            Configured MPCPlanner instance.
-        """
+        """Build an MPCPlanner from a parsed experiment YAML dict."""
         planner_config = PlannerConfig.from_dict(config)
         return cls(model=model, reward_fn=reward_fn, config=planner_config)
 
     def select_action(self, state: np.ndarray | torch.Tensor) -> int:
-        """Select the next action for the current state and replan next step.
-
-        Args:
-            state: current environment state, (state_dim,).
-
-        Returns:
-            Discrete action in {0, 1}.
-        """
+        """Plan from state (state_dim,) and return the next action in {0, 1}."""
         return plan_action(
             state=state,
             model=self.model,

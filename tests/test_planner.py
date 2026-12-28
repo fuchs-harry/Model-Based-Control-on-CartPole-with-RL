@@ -1,8 +1,7 @@
-"""Unit and true-dynamics tests for the MPC planner in src/mbrl/planner.py."""
+"""Unit, integration, and true-dynamics tests for src/mbrl/planner.py."""
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 
 import gymnasium as gym
@@ -12,9 +11,11 @@ import torch
 import yaml
 from torch import nn
 
+from mbrl.model import DynamicsModel
 from mbrl.planner import (
     MPCPlanner,
     PlannerConfig,
+    RewardFn,
     compute_alive_mask,
     plan_action,
     predicted_returns,
@@ -23,8 +24,9 @@ from mbrl.planner import (
     sample_action_sequences,
     select_best_first_action,
 )
+from mbrl.reward import alive_reward, is_terminal, shaped_reward
 
-# Gymnasium CartPole-v1 physical constants and failure thresholds.
+# Gymnasium CartPole-v1 physical constants for exact dynamics testing.
 CARTPOLE_GRAVITY = 9.8
 CARTPOLE_MASSCART = 1.0
 CARTPOLE_MASSPOLE = 0.1
@@ -33,51 +35,15 @@ CARTPOLE_HALF_LENGTH = 0.5
 CARTPOLE_POLEMASS_LENGTH = CARTPOLE_MASSPOLE * CARTPOLE_HALF_LENGTH
 CARTPOLE_FORCE_MAG = 10.0
 CARTPOLE_TAU = 0.02
-CARTPOLE_X_THRESHOLD = 2.4
-CARTPOLE_THETA_THRESHOLD = 12 * 2 * math.pi / 360
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG_PATH = REPO_ROOT / "configs" / "default.yaml"
 
 
-def cartpole_reward_and_done(states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute CartPole-v1 step rewards and termination flags for a state batch.
-
-    TODO: Replace this helper with the real reward.py implementation once
-    its function signature is finalized.
-
-    Args:
-        states: predicted CartPole states (x, x_dot, theta, theta_dot), (N, 4).
-
-    Returns:
-        Tuple of (rewards, is_terminal), each of shape (N,).
-    """
-    x = states[:, 0]
-    theta = states[:, 2]
-    is_terminal = (
-        (x < -CARTPOLE_X_THRESHOLD)
-        | (x > CARTPOLE_X_THRESHOLD)
-        | (theta < -CARTPOLE_THETA_THRESHOLD)
-        | (theta > CARTPOLE_THETA_THRESHOLD)
-    )
-    rewards = torch.ones_like(x)
-    return rewards, is_terminal
-
-
 class ConstantDeltaStubModel(nn.Module):
-    """Small stub model predicting fixed state deltas that depend on action.
-
-    Action 1 keeps the state near zero. Action 0 pushes the pole angle past
-    the termination threshold.
-    """
+    """Stub model where safe_action gives Δs = 0 and the other increases theta."""
 
     def __init__(self, safe_action: int = 1, unsafe_theta_delta: float = 0.15) -> None:
-        """Initialize the stub dynamics parameters.
-
-        Args:
-            safe_action: discrete action in {0, 1} that produces zero delta.
-            unsafe_theta_delta: angle increment applied for the unsafe action.
-        """
         super().__init__()
         self.safe_action = safe_action
         self.unsafe_theta_delta = unsafe_theta_delta
@@ -87,15 +53,6 @@ class ConstantDeltaStubModel(nn.Module):
         self.seen_no_grad: list[bool] = []
 
     def forward(self, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
-        """Return synthetic state deltas Δs for a batch of transitions.
-
-        Args:
-            states: current states, (K, 4).
-            actions: discrete actions in {0, 1}, (K,).
-
-        Returns:
-            State deltas Δs, (K, 4).
-        """
         self.call_count += 1
         self.batch_sizes.append(int(states.shape[0]))
         self.seen_eval_modes.append(not self.training)
@@ -110,19 +67,10 @@ class ConstantDeltaStubModel(nn.Module):
 class TrueCartPoleDynamicsModel(nn.Module):
     """Exact vectorized CartPole-v1 Euler dynamics returning Δs = s' - s.
 
-    Used to test the planner without learned-model error (Chua et al., 2018).
+    Isolates planner bugs from learned-model error (Chua et al., 2018).
     """
 
     def forward(self, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
-        """Compute exact CartPole-v1 single-step state deltas in batch.
-
-        Args:
-            states: current CartPole states, (K, 4).
-            actions: discrete actions in {0, 1}, (K,).
-
-        Returns:
-            Exact single-step state deltas Δs = s' - s, (K, 4).
-        """
         _, x_dot, theta, theta_dot = (
             states[:, 0],
             states[:, 1],
@@ -164,19 +112,6 @@ def make_test_config(
     cem_elite_fraction: float = 0.2,
     seed: int = 0,
 ) -> PlannerConfig:
-    """Create a small CPU-friendly PlannerConfig for unit tests.
-
-    Args:
-        planner_type: "random_shooting" or "cem".
-        horizon: planning horizon H.
-        num_sequences: number of sampled sequences K.
-        cem_iterations: number of CEM iterations.
-        cem_elite_fraction: fraction of elite sequences kept per iteration.
-        seed: fixed RNG seed.
-
-    Returns:
-        PlannerConfig instance.
-    """
     return PlannerConfig(
         planner_type=planner_type,
         horizon=horizon,
@@ -188,7 +123,6 @@ def make_test_config(
 
 
 def test_planner_config_loads_default_yaml() -> None:
-    """Default experiment YAML parses cleanly into a PlannerConfig."""
     with DEFAULT_CONFIG_PATH.open("r", encoding="utf-8") as handle:
         raw_config = yaml.safe_load(handle)
 
@@ -214,7 +148,6 @@ def test_planner_config_loads_default_yaml() -> None:
     ],
 )
 def test_planner_config_rejects_invalid_values(kwargs: dict[str, object]) -> None:
-    """Invalid hyperparameter values raise a ValueError."""
     params: dict[str, object] = {
         "planner_type": "random_shooting",
         "horizon": 10,
@@ -230,7 +163,6 @@ def test_planner_config_rejects_invalid_values(kwargs: dict[str, object]) -> Non
 
 
 def test_sample_action_sequences_shape_and_values() -> None:
-    """Sampled action sequences have shape (K, H), dtype long, and values in {0, 1}."""
     rng = np.random.default_rng(7)
     probs = np.array([0.0, 0.5, 1.0, 0.5], dtype=np.float64)
 
@@ -249,7 +181,6 @@ def test_sample_action_sequences_shape_and_values() -> None:
 
 
 def test_sample_action_sequences_rejects_mismatched_probs() -> None:
-    """Mismatched probability vector length raises a ValueError."""
     rng = np.random.default_rng(0)
     probs = np.full(3, 0.5, dtype=np.float64)
 
@@ -258,7 +189,6 @@ def test_sample_action_sequences_rejects_mismatched_probs() -> None:
 
 
 def test_rollout_states_adds_deltas_in_batch() -> None:
-    """Rollout accumulates predicted state deltas and calls the model once per step."""
     model = ConstantDeltaStubModel(safe_action=1, unsafe_theta_delta=0.1)
     start_states = torch.zeros((3, 4), dtype=torch.float32)
     action_seqs = torch.tensor(
@@ -287,8 +217,7 @@ def test_rollout_states_adds_deltas_in_batch() -> None:
 
 
 def test_compute_alive_mask_stays_false_after_termination() -> None:
-    """A rollout stays masked out even if later states move back inside bounds."""
-    is_terminal = torch.tensor(
+    is_terminal_flags = torch.tensor(
         [
             [False, False, False, False],
             [False, True, False, False],
@@ -297,7 +226,7 @@ def test_compute_alive_mask_stays_false_after_termination() -> None:
         dtype=torch.bool,
     )
 
-    alive_mask = compute_alive_mask(is_terminal)
+    alive_mask = compute_alive_mask(is_terminal_flags)
 
     expected = torch.tensor(
         [
@@ -312,23 +241,20 @@ def test_compute_alive_mask_stays_false_after_termination() -> None:
 
 
 def test_predicted_returns_penalizes_early_fall_and_uses_eval_no_grad() -> None:
-    """Rollouts that fall early score lower and always run in eval mode under no_grad."""
     model = ConstantDeltaStubModel(safe_action=1, unsafe_theta_delta=0.12)
     model.train()
 
     start_states = torch.zeros((3, 4), dtype=torch.float32)
     action_seqs = torch.tensor(
         [
-            [1, 1, 1, 1, 1],  # Never falls: return 5.
-            [1, 0, 0, 1, 1],  # Crosses 0.209 rad at step index 2: return 2.
-            [0, 0, 1, 1, 1],  # Crosses 0.209 rad at step index 1: return 1.
+            [1, 1, 1, 1, 1],  # Stays inside bounds: return 5.
+            [1, 0, 0, 1, 1],  # Crosses 0.209 rad at step 2: return 2.
+            [0, 0, 1, 1, 1],  # Crosses 0.209 rad at step 1: return 1.
         ],
         dtype=torch.long,
     )
 
-    returns = predicted_returns(
-        model, cartpole_reward_and_done, start_states, action_seqs
-    )
+    returns = predicted_returns(model, alive_reward, start_states, action_seqs)
 
     assert returns.shape == (3,)
     assert torch.allclose(returns, torch.tensor([5.0, 2.0, 1.0]))
@@ -338,11 +264,7 @@ def test_predicted_returns_penalizes_early_fall_and_uses_eval_no_grad() -> None:
     assert not model.training
 
 
-def test_cartpole_termination_matches_gymnasium_on_random_states() -> None:
-    """CartPole termination helper agrees with Gymnasium on random transitions.
-
-    TODO: Point this test at src/mbrl/reward.py once reward.py is implemented.
-    """
+def test_reward_termination_matches_gymnasium_on_random_states() -> None:
     env = gym.make("CartPole-v1")
     rng = np.random.default_rng(123)
     env.reset(seed=123)
@@ -369,19 +291,24 @@ def test_cartpole_termination_matches_gymnasium_on_random_states() -> None:
             next_state_tensor = torch.as_tensor(
                 next_obs, dtype=torch.float32
             ).unsqueeze(0)
-            _, pred_terminated = cartpole_reward_and_done(next_state_tensor)
+            _, alive_terminated = alive_reward(next_state_tensor)
+            shaped_r, shaped_terminated = shaped_reward(next_state_tensor)
+            direct_terminated = is_terminal(next_state_tensor)
 
-            assert bool(pred_terminated.item()) is bool(gym_terminated)
+            assert bool(alive_terminated.item()) is bool(gym_terminated)
+            assert bool(shaped_terminated.item()) is bool(gym_terminated)
+            assert bool(direct_terminated.item()) is bool(gym_terminated)
+            if not gym_terminated:
+                assert 0.0 <= float(shaped_r.item()) <= 1.0
             num_terminated += int(gym_terminated)
     finally:
         env.close()
 
-    # Confirm the random sample covered both surviving and terminal transitions.
+    # Check that the sample covered both surviving and terminal transitions.
     assert 0 < num_terminated < num_checked
 
 
 def test_refit_elite_probs_shape_and_elite_mean() -> None:
-    """CEM refit returns shape (H,) matching the mean action frequency of top elites."""
     action_seqs = torch.tensor(
         [
             [1, 0, 1],
@@ -400,7 +327,6 @@ def test_refit_elite_probs_shape_and_elite_mean() -> None:
 
 
 def test_select_best_first_action_picks_max_and_breaks_ties() -> None:
-    """Unique maximum picks that sequence's first action and ties use majority vote."""
     action_seqs = torch.tensor([[0, 0], [1, 1], [0, 1]], dtype=torch.long)
     unique_returns = torch.tensor([1.0, 5.0, 2.0])
     assert select_best_first_action(action_seqs, unique_returns) == 1
@@ -410,26 +336,24 @@ def test_select_best_first_action_picks_max_and_breaks_ties() -> None:
 
 
 def test_random_shooting_returns_valid_action() -> None:
-    """Random shooting returns a Python int in {0, 1}."""
     model = ConstantDeltaStubModel(safe_action=1)
     config = make_test_config(planner_type="random_shooting", seed=3)
     rng = np.random.default_rng(config.seed)
     state = np.zeros(4, dtype=np.float32)
 
-    action = plan_action(state, model, cartpole_reward_and_done, config, rng)
+    action = plan_action(state, model, alive_reward, config, rng)
 
     assert type(action) is int
     assert action in {0, 1}
 
 
 def test_cem_returns_valid_action() -> None:
-    """CEM returns a Python int in {0, 1}."""
     model = ConstantDeltaStubModel(safe_action=1)
     config = make_test_config(planner_type="cem", seed=3)
     rng = np.random.default_rng(config.seed)
     state = np.zeros(4, dtype=np.float32)
 
-    action = plan_action(state, model, cartpole_reward_and_done, config, rng)
+    action = plan_action(state, model, alive_reward, config, rng)
 
     assert type(action) is int
     assert action in {0, 1}
@@ -437,13 +361,12 @@ def test_cem_returns_valid_action() -> None:
 
 @pytest.mark.parametrize("planner_type", ["random_shooting", "cem"])
 def test_same_seed_and_state_give_same_action(planner_type: str) -> None:
-    """Identical seed and state produce identical action sequences."""
     model = ConstantDeltaStubModel(safe_action=1, unsafe_theta_delta=0.05)
     config = make_test_config(planner_type=planner_type, seed=42)
     state = np.array([0.1, -0.2, 0.05, 0.03], dtype=np.float32)
 
-    planner_a = MPCPlanner(model, cartpole_reward_and_done, config)
-    planner_b = MPCPlanner(model, cartpole_reward_and_done, config)
+    planner_a = MPCPlanner(model, alive_reward, config)
+    planner_b = MPCPlanner(model, alive_reward, config)
 
     actions_a = [planner_a.select_action(state) for _ in range(5)]
     actions_b = [planner_b.select_action(state) for _ in range(5)]
@@ -457,8 +380,7 @@ def test_planner_chooses_safe_action_on_stub_dynamics(
     planner_type: str,
     safe_action: int,
 ) -> None:
-    """Planner selects the action that keeps the pole upright in a stub model."""
-    # Any single unsafe step pushes theta past the 0.209 rad threshold.
+    # Any single unsafe step pushes theta past the 12-degree limit.
     model = ConstantDeltaStubModel(safe_action=safe_action, unsafe_theta_delta=0.25)
     config = make_test_config(
         planner_type=planner_type,
@@ -468,7 +390,7 @@ def test_planner_chooses_safe_action_on_stub_dynamics(
         cem_elite_fraction=0.25,
         seed=0,
     )
-    planner = MPCPlanner(model, cartpole_reward_and_done, config)
+    planner = MPCPlanner(model, alive_reward, config)
     state = np.zeros(4, dtype=np.float32)
 
     action = planner.select_action(state)
@@ -477,31 +399,51 @@ def test_planner_chooses_safe_action_on_stub_dynamics(
 
 
 def test_mpc_planner_from_config_runs_with_default_yaml() -> None:
-    """MPCPlanner.from_config builds a working planner from configs/default.yaml."""
     with DEFAULT_CONFIG_PATH.open("r", encoding="utf-8") as handle:
         raw_config = yaml.safe_load(handle)
 
     model = ConstantDeltaStubModel(safe_action=1)
-    planner = MPCPlanner.from_config(raw_config, model, cartpole_reward_and_done)
+    planner = MPCPlanner.from_config(raw_config, model, alive_reward)
     action = planner.select_action(np.zeros(4, dtype=np.float32))
 
     assert type(action) is int
     assert action in {0, 1}
 
 
+@pytest.mark.parametrize("planner_type", ["random_shooting", "cem"])
+@pytest.mark.parametrize("reward_fn", [alive_reward, shaped_reward])
+def test_planner_integrates_with_dynamics_model_and_reward_fns(
+    planner_type: str,
+    reward_fn: RewardFn,
+) -> None:
+    torch.manual_seed(0)
+    model = DynamicsModel(hidden_sizes=[256, 256])
+    model.train()
+    config = make_test_config(planner_type=planner_type, horizon=6, num_sequences=16)
+    planner = MPCPlanner(model, reward_fn, config)
+    state = np.array([0.05, -0.1, 0.02, 0.01], dtype=np.float32)
+
+    action = planner.select_action(state)
+
+    assert type(action) is int
+    assert action in {0, 1}
+    assert not model.training
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize(
-    ("planner_type", "num_sequences"),
+    ("planner_type", "num_sequences", "reward_fn"),
     [
-        ("random_shooting", 500),
-        ("cem", 150),
+        ("random_shooting", 500, alive_reward),
+        ("cem", 150, alive_reward),
+        ("cem", 150, shaped_reward),
     ],
 )
 def test_planner_keeps_pole_up_with_true_cartpole_dynamics(
     planner_type: str,
     num_sequences: int,
+    reward_fn: RewardFn,
 ) -> None:
-    """With exact CartPole dynamics, MPC solves a full 500-step CartPole-v1 episode."""
     env = gym.make("CartPole-v1")
     obs, _ = env.reset(seed=0)
     true_model = TrueCartPoleDynamicsModel()
@@ -513,7 +455,7 @@ def test_planner_keeps_pole_up_with_true_cartpole_dynamics(
         cem_elite_fraction=0.1,
         seed=0,
     )
-    planner = MPCPlanner(true_model, cartpole_reward_and_done, config)
+    planner = MPCPlanner(true_model, reward_fn, config)
 
     episode_return = 0.0
     is_done = False
