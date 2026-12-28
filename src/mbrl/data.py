@@ -58,12 +58,46 @@ def rollout(env: gym.Env, policy):
     return s, a, s_next, total_reward
     
     
+def collect(env, policy, num_episodes):
+    """Run several episodes and return them as a list."""
+    episodes = []
+    for i_episode in range(num_episodes):
+        episodes.append(rollout(env,policy=policy))
+    return episodes
 
+class TransitionDataset(Dataset):
+    """All transitions (s, a, s_next) of the given episodes."""
+
+    def __init__(self, episodes):
+        # join the arrays of all episodes (np.concatenate) and convert them
+        # with torch.from_numpy:  self.s (N, 4), self.a (N,), self.s_next (N, 4)
+        s, a, s_next, ret = zip(*episodes)
+
+        s      = np.concatenate(s)
+        a      = np.concatenate(a)
+        s_next = np.concatenate(s_next)
+        ret    = np.array(ret, dtype=np.float32)   # shape (n_episodes,)
+
+
+        self.s      = torch.from_numpy(s).float()
+        self.a      = torch.from_numpy(a).long()        # diskrete Actions
+        self.s_next = torch.from_numpy(s_next).float()
+        self.ret    = torch.from_numpy(ret).float()
+
+    def __len__(self):
+        # number of transitions N
+        return len(self.s)
+
+    def __getitem__(self, i):
+        # transition number i as a tuple (s, a, s_next)
+        return self.s[i], self.a[i], self.s_next[i]
 
 
 if __name__ == "__main__":  # temporary check
     env = make_env("CartPole-v1", seed=0)
-    s, a, s_next, ret = rollout(env, lambda s: int(env.action_space.sample()))
-    print(s.shape, a.shape, s_next.shape, ret)
-    print(np.array_equal(s[1:], s_next[:-1]))
+    episodes = collect(env, lambda s: int(env.action_space.sample()), 10)
+    data = TransitionDataset(episodes)
+    print(len(episodes), len(data))   # 10 234
+    print(data[0])                    # one (s, a, s_next) as tensors
+
 
