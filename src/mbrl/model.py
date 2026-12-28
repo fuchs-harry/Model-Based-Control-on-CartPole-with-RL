@@ -29,7 +29,7 @@ class DynamicsModel(nn.Module):
         a= a.unsqueeze(1)
     
         s = (s - self.s_mean) / self.s_std.clamp_min(1e-6)
-        x = torch.cat([s, a], dim=1)               # (batch, 6)
+        x = torch.cat([s, a], dim=1)               # (batch, 5)
         return self.net(x)                                # (batch, 4)
 
     def set_normalisation(self, s, s_next):
@@ -48,9 +48,51 @@ class DynamicsModel(nn.Module):
         ds_norm = self(s, a)                      # 1. normalised change
         ds = ds_norm * self.ds_std + self.ds_mean # 2. real change
         return s + ds                             # 3. next state
-        
+
+
+def loss_fn(model, s, a, s_next):
+    """MSE between the predicted and the true normalised change."""
+    ds = s_next - s
+    ds_norm = (ds - model.ds_mean) / model.ds_std
+    return nn.functional.mse_loss(model(s, a), ds_norm)
+
+
+def train_model(model, train_loader, val_loader, lr, max_epochs):
+    """Train with Adam and return the train and validation loss of every epoch."""
+    # mean and std come from the training data only, the validation data must stay unseen
+    model.set_normalisation(train_loader.dataset.s, train_loader.dataset.s_next)
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    history = {"train": [], "val": []}
+
+    for epoch in range(max_epochs):
+        # Training: one weight update per batch
+        train_loss = 0.0
+        for s, a, s_next in train_loader:
+            optimizer.zero_grad()
+            loss = loss_fn(model, s, a, s_next)
+            loss.backward()
+            optimizer.step()
+            train_loss += loss.item() * len(s)  # the last batch is smaller, so weight by its size
+
+        # Validation: only measure, no weight updates
+        val_loss = 0.0
+        with torch.no_grad():
+            for s, a, s_next in val_loader:
+                val_loss += loss_fn(model, s, a, s_next).item() * len(s)
+
+        history["train"].append(train_loss / len(train_loader.dataset))
+        history["val"].append(val_loss / len(val_loader.dataset))
+
+    return history
+
 
 if __name__ == "__main__":  # temporary check
+    from data import collect, make_env, make_loaders
+
+    torch.manual_seed(0)
+    env = make_env("CartPole-v1", seed=0)
+    episodes = collect(env, lambda s: int(env.action_space.sample()), 50)
+    train_loader, val_loader = make_loaders(episodes, val_fraction=0.2, batch_size=64, seed=0)
     model = DynamicsModel([128, 128])
-    print(model(torch.randn(32, 4), torch.randint(0, 2, (32,))).shape)   # (32, 4)
-    print(sum(p.numel() for p in model.parameters()))
+    history = train_model(model, train_loader, val_loader, lr=1e-3, max_epochs=100)
+    print(history["val"][0], history["val"][-1])
