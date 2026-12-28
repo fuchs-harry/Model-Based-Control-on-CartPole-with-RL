@@ -107,17 +107,8 @@ def make_loaders(episodes, val_fraction, batch_size, seed):
 
     train_ds = TransitionDataset(train_ds)
     val_ds = TransitionDataset(val_ds)
-    
+
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
     val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False)
     
     return train_loader, val_loader
-
-
-if __name__ == "__main__":  # temporary check
-    env = make_env("CartPole-v1", seed=0)
-    episodes = collect(env, lambda s: int(env.action_space.sample()), 10)
-    train_loader, val_loader = make_loaders(episodes, val_fraction=0.2, batch_size=32, seed=0)
-    print(len(train_loader.dataset), len(val_loader.dataset))   # 195 39
-    s, a, s_next = next(iter(train_loader))
-    print(s.shape, a.shape, s_next.shape)   # (32, 4) (32,) (32, 4)
