@@ -1,4 +1,5 @@
-"""TODO: see README.md for what belongs in model.py."""
+"""Dynamics model: an MLP that predicts the state change, and its training loop."""
+
 import copy
 
 import torch

@@ -1,14 +1,9 @@
-"""TODO: see README.md for what belongs in data.py."""
-
-import torch
-from torch.utils.data import DataLoader, Dataset, random_split
+"""Data for the dynamics model: environment, episodes and train/validation loaders."""
 
 import gymnasium as gym
-
-
-#-- Episode
-from typing import Callable, NamedTuple
 import numpy as np
+import torch
+from torch.utils.data import DataLoader, Dataset, random_split
 
 def make_env(name: str, seed: int, render_mode: str | None = None) -> gym.Env:
     """Create an environment whose start states and random actions follow from `seed`."""
@@ -37,7 +32,7 @@ def rollout(env: gym.Env, policy):
     total_reward = 0
 
     while not episode_over:
-        action = policy(state)  # Random action for now - real agents will be smarter!
+        action = policy(state)  # random or MPC
 
         next_state, reward, terminated, truncated, info = env.step(action)
 

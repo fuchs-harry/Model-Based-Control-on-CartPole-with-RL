@@ -9,7 +9,6 @@ data:
 
 model:
   hidden_sizes: [256, 256]
-  predict_delta: true
   lr: 1.0e-3
   batch_size: 64
   max_epochs: 200
@@ -19,8 +18,8 @@ planner:
   type: random_shooting      # random_shooting | cem
   reward: shaped             # shaped | alive, only ranks action sequences
   horizon: 10                # see README, "Why these defaults"
-  num_sequences: 200
-  cem_iterations: 5
+  num_sequences: 200         # per decision for random_shooting, per iteration for cem
+  cem_iterations: 5          # cem evaluates cem_iterations * num_sequences per decision
   cem_elite_fraction: 0.1
 
 loop:

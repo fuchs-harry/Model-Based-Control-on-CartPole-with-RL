@@ -64,16 +64,19 @@ Run the tests with `pytest`, or `pytest -m "not slow"` for the quick ones.
 
 ### Why these defaults
 
-The numbers come from small tests (2 to 3 seeds, shaped reward). They justify the defaults, they are not results for
+The numbers come from small tests (2 to 5 seeds, shaped reward). They justify the defaults, they are not results for
 the report.
 
 | Setting | Before | Now | Why |
 |---|---|---|---|
-| `loop.start_episodes` | 50 (`data.random_episodes`) | 2 | With 5 or more random episodes the controller already reached 500 before the first round, so the learning curve was flat. With 2 episodes (about 50 steps) it started at 377 on average and all 3 seeds reached 500 after one MPC episode. 2 is also the minimum: one episode for training, one for validation. |
+| `loop.start_episodes` | 50 (`data.random_episodes`) | 2 | With 5 or more random episodes the controller already reached 500 before the first round, so the learning curve was flat. With 2 episodes (about 50 steps) it started at 356 on average over 5 seeds. After one MPC episode 4 of 5 seeds reached 500, the fifth (336) needed a second one. 2 is also the minimum: one episode for training, one for validation. |
 | `planner.horizon` | 20 | 10 | With 50 sequences, `H = 10` always reached 500 and `H = 30` only about 390. The drop was the same with the exact physics, so it does not come from model errors: a few random sequences cover long horizons badly. |
 | `planner.num_sequences` | 500 | 200 | Together with `H = 10`, planning takes about 8 ms instead of 38 ms per step. 50 sequences were already enough at `H = 10`, 200 leaves a margin for a weak early model. |
-| `loop.iterations` | 10 | 5 | All seeds reached 500 in round 1. The later rounds check that it stays there: the mean per round was between 487 and 500. A run takes about 2 minutes per seed. |
+| `loop.iterations` | 10 | 5 | All 5 seeds reached 500 by round 2. The later rounds check that it stays there: from round 2 on, the mean return of a single seed was between 487 and 500. A run takes about 2 minutes per seed. |
 | `planner.reward` | - | `shaped` | With the plain +1 reward (`alive`), about 40 % of the sequences tie for the best return and the planner cannot tell them apart. |
+
+`planner.num_sequences` counts per decision for random shooting but per iteration for CEM. For a fair comparison, divide
+it by `cem_iterations` when using CEM (200 sequences are 5 iterations of 40).
 
 `data.random_episodes` stays at 50 because the notebooks use it. `model.ipynb` and `planner.ipynb` now set `H = 20`
 (and `K = 500`) themselves, so their saved results stay valid.
