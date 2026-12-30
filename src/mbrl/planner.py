@@ -9,6 +9,8 @@ from typing import Any, Protocol
 import numpy as np
 import torch
 
+from mbrl.reward import Reward
+
 VALID_PLANNER_TYPES = ("random_shooting", "cem")
 
 
@@ -27,21 +29,6 @@ class DynamicsModel(Protocol):
 
         Returns:
             Unnormalised state deltas Δs, (K, state_dim).
-        """
-        ...
-
-
-class RewardFn(Protocol):
-    """Expected interface matching mbrl.reward.alive_reward and shaped_reward."""
-
-    def __call__(self, states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Score predicted states and flag terminal ones.
-
-        Args:
-            states: flattened predicted states, (N, state_dim).
-
-        Returns:
-            Tuple of (rewards, is_terminal), each (N,).
         """
         ...
 
@@ -160,7 +147,7 @@ def compute_alive_mask(is_terminal: torch.Tensor) -> torch.Tensor:
 
 def predicted_returns(
     model: DynamicsModel,
-    reward_fn: RewardFn,
+    reward: Reward,
     states: torch.Tensor,
     action_seqs: torch.Tensor,
 ) -> torch.Tensor:
@@ -168,7 +155,7 @@ def predicted_returns(
 
     Args:
         model: dynamics model returning unnormalised Δs = s' - s.
-        reward_fn: callable returning (rewards, is_terminal).
+        reward: mbrl.reward.Reward, returns (rewards, is_terminal).
         states: start state repeated per sequence, (K, state_dim).
         action_seqs: actions in {0, 1}, (K, H).
 
@@ -182,7 +169,7 @@ def predicted_returns(
     with torch.no_grad():
         next_states = rollout_states(model, states, action_seqs)
         flat_states = next_states.reshape(num_sequences * horizon, state_dim)
-        flat_rewards, flat_terminal = reward_fn(flat_states)
+        flat_rewards, flat_terminal = reward(flat_states)
         rewards = flat_rewards.reshape(num_sequences, horizon)
         is_terminal = flat_terminal.reshape(num_sequences, horizon)
 
@@ -247,7 +234,7 @@ def _prepare_start_states(
 def _plan_random_shooting(
     start_states: torch.Tensor,
     model: DynamicsModel,
-    reward_fn: RewardFn,
+    reward: Reward,
     config: PlannerConfig,
     rng: np.random.Generator,
 ) -> int:
@@ -259,14 +246,14 @@ def _plan_random_shooting(
         uniform_probs,
         rng,
     )
-    returns = predicted_returns(model, reward_fn, start_states, action_seqs)
+    returns = predicted_returns(model, reward, start_states, action_seqs)
     return select_best_first_action(action_seqs, returns)
 
 
 def _plan_cem(
     start_states: torch.Tensor,
     model: DynamicsModel,
-    reward_fn: RewardFn,
+    reward: Reward,
     config: PlannerConfig,
     rng: np.random.Generator,
 ) -> int:
@@ -282,7 +269,7 @@ def _plan_cem(
             probs,
             rng,
         )
-        returns = predicted_returns(model, reward_fn, start_states, action_seqs)
+        returns = predicted_returns(model, reward, start_states, action_seqs)
         iter_max_return = float(returns.max().item())
 
         # Prefer later refined iterations on a tie.
@@ -298,7 +285,7 @@ def _plan_cem(
 def plan_action(
     state: np.ndarray | torch.Tensor,
     model: DynamicsModel,
-    reward_fn: RewardFn,
+    reward: Reward,
     config: PlannerConfig,
     rng: np.random.Generator,
 ) -> int:
@@ -307,7 +294,7 @@ def plan_action(
     Args:
         state: current state, (state_dim,).
         model: dynamics model returning unnormalised Δs = s' - s.
-        reward_fn: callable returning (rewards, is_terminal).
+        reward: mbrl.reward.Reward, returns (rewards, is_terminal).
         config: planner hyperparameters.
         rng: seeded numpy Generator.
 
@@ -316,8 +303,8 @@ def plan_action(
     """
     start_states = _prepare_start_states(state, config.num_sequences)
     if config.planner_type == "random_shooting":
-        return _plan_random_shooting(start_states, model, reward_fn, config, rng)
-    return _plan_cem(start_states, model, reward_fn, config, rng)
+        return _plan_random_shooting(start_states, model, reward, config, rng)
+    return _plan_cem(start_states, model, reward, config, rng)
 
 
 class MPCPlanner:
@@ -326,11 +313,11 @@ class MPCPlanner:
     def __init__(
         self,
         model: DynamicsModel,
-        reward_fn: RewardFn,
+        reward: Reward,
         config: PlannerConfig,
     ) -> None:
         self.model = model
-        self.reward_fn = reward_fn
+        self.reward = reward
         self.config = config
         self.rng = np.random.default_rng(config.seed)
 
@@ -339,18 +326,18 @@ class MPCPlanner:
         cls,
         config: Mapping[str, Any],
         model: DynamicsModel,
-        reward_fn: RewardFn,
+        reward: Reward,
     ) -> MPCPlanner:
         """Build an MPCPlanner from a parsed experiment YAML dict."""
         planner_config = PlannerConfig.from_dict(config)
-        return cls(model=model, reward_fn=reward_fn, config=planner_config)
+        return cls(model=model, reward=reward, config=planner_config)
 
     def select_action(self, state: np.ndarray | torch.Tensor) -> int:
         """Plan from state (state_dim,) and return the next action in {0, 1}."""
         return plan_action(
             state=state,
             model=self.model,
-            reward_fn=self.reward_fn,
+            reward=self.reward,
             config=self.config,
             rng=self.rng,
         )

@@ -1,14 +1,9 @@
-"""TODO: see README.md for what belongs in data.py."""
-
-import torch
-from torch.utils.data import DataLoader, Dataset, random_split
+"""Data for the dynamics model: environment, episodes and train/validation loaders."""
 
 import gymnasium as gym
-
-
-#-- Episode
-from typing import Callable, NamedTuple
 import numpy as np
+import torch
+from torch.utils.data import DataLoader, Dataset, random_split
 
 def make_env(name: str, seed: int, render_mode: str | None = None) -> gym.Env:
     """Create an environment whose start states and random actions follow from `seed`."""
@@ -37,7 +32,7 @@ def rollout(env: gym.Env, policy):
     total_reward = 0
 
     while not episode_over:
-        action = policy(state)  # Random action for now - real agents will be smarter!
+        action = policy(state)  # random or MPC
 
         next_state, reward, terminated, truncated, info = env.step(action)
 
@@ -109,13 +104,19 @@ def make_loaders(episodes, val_fraction, batch_size, seed, mirror=False):
     With `mirror`, the training data also contains the mirror image of every transition. The
     validation data always stays as it was recorded.
     """
-    # 1. random_split(episodes, [train share, val share], generator=...)
+    # 1. random_split(episodes, [train number, val number], generator=...)
     #    for a fixed split: torch.Generator().manual_seed(seed)
     # 2. one TransitionDataset for each part
     # 3. one DataLoader for each part
 
+    if len(episodes) < 2:
+        raise ValueError("Need at least 2 episodes, one for training and one for validation.")
+
+    # The RL loop starts with very few episodes, so always keep at least one for validation
+    num_val = max(1, int(len(episodes) * val_fraction))
+
     train_ds, val_ds = random_split(
-    episodes, [1 - val_fraction, val_fraction],
+    episodes, [len(episodes) - num_val, num_val],
     generator=torch.Generator().manual_seed(seed)   # reproducible
     )
 
