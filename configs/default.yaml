@@ -3,7 +3,7 @@ seed: 0
 env: CartPole-v1
 
 data:
-  random_episodes: 50        # initial data from a random policy
+  random_episodes: 50        # random data for the notebooks, the loop uses loop.start_episodes
   val_fraction: 0.2
   mirror: true               # add the mirror image of every training transition
 
@@ -17,12 +17,14 @@ model:
 
 planner:
   type: random_shooting      # random_shooting | cem
-  horizon: 20
-  num_sequences: 500
+  reward: shaped             # shaped | alive, only ranks action sequences
+  horizon: 10                # see README, "Why these defaults"
+  num_sequences: 200
   cem_iterations: 5
   cem_elite_fraction: 0.1
 
 loop:
-  iterations: 10             # collect -> retrain -> control
+  start_episodes: 2          # random episodes before the first training
+  iterations: 5              # collect -> retrain -> control
   episodes_per_iteration: 1
   eval_episodes: 5

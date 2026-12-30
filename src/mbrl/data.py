@@ -109,13 +109,19 @@ def make_loaders(episodes, val_fraction, batch_size, seed, mirror=False):
     With `mirror`, the training data also contains the mirror image of every transition. The
     validation data always stays as it was recorded.
     """
-    # 1. random_split(episodes, [train share, val share], generator=...)
+    # 1. random_split(episodes, [train number, val number], generator=...)
     #    for a fixed split: torch.Generator().manual_seed(seed)
     # 2. one TransitionDataset for each part
     # 3. one DataLoader for each part
 
+    if len(episodes) < 2:
+        raise ValueError("Need at least 2 episodes, one for training and one for validation.")
+
+    # The RL loop starts with very few episodes, so always keep at least one for validation
+    num_val = max(1, int(len(episodes) * val_fraction))
+
     train_ds, val_ds = random_split(
-    episodes, [1 - val_fraction, val_fraction],
+    episodes, [len(episodes) - num_val, num_val],
     generator=torch.Generator().manual_seed(seed)   # reproducible
     )
 

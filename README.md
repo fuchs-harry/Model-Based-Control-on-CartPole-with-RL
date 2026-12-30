@@ -47,6 +47,37 @@ pip install -r requirements.txt
 
 CartPole is tiny: everything runs on a laptop CPU, no GPU needed.
 
+## Running the loop
+
+```python
+import yaml
+from mbrl.loop import run_loop  # with src/ on the Python path
+
+cfg = yaml.safe_load(open("configs/default.yaml", encoding="utf-8"))
+results = run_loop(cfg)  # one dict per round: env_steps, mean_return, returns, val_loss, ...
+```
+
+Round 0 is the model trained on random data only. Every later round adds one MPC episode and trains a new model on
+all data. Evaluation episodes never become training data and do not count as environment steps.
+
+Run the tests with `pytest`, or `pytest -m "not slow"` for the quick ones.
+
+### Why these defaults
+
+The numbers come from small tests (2 to 3 seeds, shaped reward). They justify the defaults, they are not results for
+the report.
+
+| Setting | Before | Now | Why |
+|---|---|---|---|
+| `loop.start_episodes` | 50 (`data.random_episodes`) | 2 | With 5 or more random episodes the controller already reached 500 before the first round, so the learning curve was flat. With 2 episodes (about 50 steps) it started at 377 on average and all 3 seeds reached 500 after one MPC episode. 2 is also the minimum: one episode for training, one for validation. |
+| `planner.horizon` | 20 | 10 | With 50 sequences, `H = 10` always reached 500 and `H = 30` only about 390. The drop was the same with the exact physics, so it does not come from model errors: a few random sequences cover long horizons badly. |
+| `planner.num_sequences` | 500 | 200 | Together with `H = 10`, planning takes about 8 ms instead of 38 ms per step. 50 sequences were already enough at `H = 10`, 200 leaves a margin for a weak early model. |
+| `loop.iterations` | 10 | 5 | All seeds reached 500 in round 1. The later rounds check that it stays there: the mean per round was between 487 and 500. A run takes about 2 minutes per seed. |
+| `planner.reward` | - | `shaped` | With the plain +1 reward (`alive`), about 40 % of the sequences tie for the best return and the planner cannot tell them apart. |
+
+`data.random_episodes` stays at 50 because the notebooks use it. `model.ipynb` and `planner.ipynb` now set `H = 20`
+(and `K = 500`) themselves, so their saved results stay valid.
+
 ## Working together
 
 - `main` always runs. Work on a branch (`feature/planner-cem`, `exp/horizon-ablation`, ...) and merge via pull request.
