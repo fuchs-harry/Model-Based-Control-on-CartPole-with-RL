@@ -11,9 +11,9 @@ import torch
 from mbrl.data import collect, make_env, make_loaders
 from mbrl.model import DynamicsModel, train_model
 from mbrl.planner import MPCPlanner
-from mbrl.reward import alive_reward, shaped_reward
+from mbrl.reward import AliveReward, ShapedReward
 
-REWARDS = {"alive": alive_reward, "shaped": shaped_reward}
+REWARDS = {"alive": AliveReward(), "shaped": ShapedReward()}
 
 # Test episodes start from other states than the training episodes
 EVAL_SEED_OFFSET = 10_000

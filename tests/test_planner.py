@@ -15,7 +15,6 @@ from mbrl.model import DynamicsModel
 from mbrl.planner import (
     MPCPlanner,
     PlannerConfig,
-    RewardFn,
     compute_alive_mask,
     plan_action,
     predicted_returns,
@@ -24,7 +23,7 @@ from mbrl.planner import (
     sample_action_sequences,
     select_best_first_action,
 )
-from mbrl.reward import alive_reward, is_terminal, shaped_reward
+from mbrl.reward import AliveReward, Reward, ShapedReward
 
 # Gymnasium CartPole-v1 physical constants for exact dynamics testing.
 CARTPOLE_GRAVITY = 9.8
@@ -254,7 +253,7 @@ def test_predicted_returns_penalizes_early_fall_and_uses_eval_no_grad() -> None:
         dtype=torch.long,
     )
 
-    returns = predicted_returns(model, alive_reward, start_states, action_seqs)
+    returns = predicted_returns(model, AliveReward(), start_states, action_seqs)
 
     assert returns.shape == (3,)
     assert torch.allclose(returns, torch.tensor([5.0, 2.0, 1.0]))
@@ -291,13 +290,11 @@ def test_reward_termination_matches_gymnasium_on_random_states() -> None:
             next_state_tensor = torch.as_tensor(
                 next_obs, dtype=torch.float32
             ).unsqueeze(0)
-            _, alive_terminated = alive_reward(next_state_tensor)
-            shaped_r, shaped_terminated = shaped_reward(next_state_tensor)
-            direct_terminated = is_terminal(next_state_tensor)
+            _, alive_terminated = AliveReward()(next_state_tensor)
+            shaped_r, shaped_terminated = ShapedReward()(next_state_tensor)
 
             assert bool(alive_terminated.item()) is bool(gym_terminated)
             assert bool(shaped_terminated.item()) is bool(gym_terminated)
-            assert bool(direct_terminated.item()) is bool(gym_terminated)
             if not gym_terminated:
                 assert 0.0 <= float(shaped_r.item()) <= 1.0
             num_terminated += int(gym_terminated)
@@ -341,7 +338,7 @@ def test_random_shooting_returns_valid_action() -> None:
     rng = np.random.default_rng(config.seed)
     state = np.zeros(4, dtype=np.float32)
 
-    action = plan_action(state, model, alive_reward, config, rng)
+    action = plan_action(state, model, AliveReward(), config, rng)
 
     assert type(action) is int
     assert action in {0, 1}
@@ -353,7 +350,7 @@ def test_cem_returns_valid_action() -> None:
     rng = np.random.default_rng(config.seed)
     state = np.zeros(4, dtype=np.float32)
 
-    action = plan_action(state, model, alive_reward, config, rng)
+    action = plan_action(state, model, AliveReward(), config, rng)
 
     assert type(action) is int
     assert action in {0, 1}
@@ -365,8 +362,8 @@ def test_same_seed_and_state_give_same_action(planner_type: str) -> None:
     config = make_test_config(planner_type=planner_type, seed=42)
     state = np.array([0.1, -0.2, 0.05, 0.03], dtype=np.float32)
 
-    planner_a = MPCPlanner(model, alive_reward, config)
-    planner_b = MPCPlanner(model, alive_reward, config)
+    planner_a = MPCPlanner(model, AliveReward(), config)
+    planner_b = MPCPlanner(model, AliveReward(), config)
 
     actions_a = [planner_a.select_action(state) for _ in range(5)]
     actions_b = [planner_b.select_action(state) for _ in range(5)]
@@ -390,7 +387,7 @@ def test_planner_chooses_safe_action_on_stub_dynamics(
         cem_elite_fraction=0.25,
         seed=0,
     )
-    planner = MPCPlanner(model, alive_reward, config)
+    planner = MPCPlanner(model, AliveReward(), config)
     state = np.zeros(4, dtype=np.float32)
 
     action = planner.select_action(state)
@@ -403,7 +400,7 @@ def test_mpc_planner_from_config_runs_with_default_yaml() -> None:
         raw_config = yaml.safe_load(handle)
 
     model = ConstantDeltaStubModel(safe_action=1)
-    planner = MPCPlanner.from_config(raw_config, model, alive_reward)
+    planner = MPCPlanner.from_config(raw_config, model, AliveReward())
     action = planner.select_action(np.zeros(4, dtype=np.float32))
 
     assert type(action) is int
@@ -411,16 +408,16 @@ def test_mpc_planner_from_config_runs_with_default_yaml() -> None:
 
 
 @pytest.mark.parametrize("planner_type", ["random_shooting", "cem"])
-@pytest.mark.parametrize("reward_fn", [alive_reward, shaped_reward])
-def test_planner_integrates_with_dynamics_model_and_reward_fns(
+@pytest.mark.parametrize("planning_reward", [AliveReward(), ShapedReward()])
+def test_planner_integrates_with_dynamics_model_and_rewards(
     planner_type: str,
-    reward_fn: RewardFn,
+    planning_reward: Reward,
 ) -> None:
     torch.manual_seed(0)
     model = DynamicsModel(hidden_sizes=[256, 256])
     model.train()
     config = make_test_config(planner_type=planner_type, horizon=6, num_sequences=16)
-    planner = MPCPlanner(model, reward_fn, config)
+    planner = MPCPlanner(model, planning_reward, config)
     state = np.array([0.05, -0.1, 0.02, 0.01], dtype=np.float32)
 
     action = planner.select_action(state)
@@ -432,17 +429,17 @@ def test_planner_integrates_with_dynamics_model_and_reward_fns(
 
 @pytest.mark.slow
 @pytest.mark.parametrize(
-    ("planner_type", "num_sequences", "reward_fn"),
+    ("planner_type", "num_sequences", "planning_reward"),
     [
-        ("random_shooting", 500, alive_reward),
-        ("cem", 150, alive_reward),
-        ("cem", 150, shaped_reward),
+        ("random_shooting", 500, AliveReward()),
+        ("cem", 150, AliveReward()),
+        ("cem", 150, ShapedReward()),
     ],
 )
 def test_planner_keeps_pole_up_with_true_cartpole_dynamics(
     planner_type: str,
     num_sequences: int,
-    reward_fn: RewardFn,
+    planning_reward: Reward,
 ) -> None:
     env = gym.make("CartPole-v1")
     obs, _ = env.reset(seed=0)
@@ -455,7 +452,7 @@ def test_planner_keeps_pole_up_with_true_cartpole_dynamics(
         cem_elite_fraction=0.1,
         seed=0,
     )
-    planner = MPCPlanner(true_model, reward_fn, config)
+    planner = MPCPlanner(true_model, planning_reward, config)
 
     episode_return = 0.0
     is_done = False
